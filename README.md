@@ -1,3 +1,60 @@
+# sd-webui-forge-neo for Anima-2.9B
+
+RTX 3070（8GB VRAM / Ampere `sm_86`）向けに、Anima-2.9B の画像生成を出力精度を極力維持したまま軽量化・高速化したフォークです。  
+主な変更点は、**混合精度 INT8（ConvRot）量子化**・**Fused QKV**・**Cross-Attention KV / 3D RoPE キャッシュ**・`comfy-kitchen` カーネル融合（`ck.adaln` / `ck.int8_linear` / `ck.int8_attention`）・`Qwen2DVAE` の VRAM 見積もり修正です。
+
+## 量子化モデル作成スクリプトの使い方
+
+元の BF16 チェックポイントから、Forge Neo / ComfyUI 互換の混合精度 INT8（ConvRot）モデルを作成します（元ファイルは変更しません）。
+
+```powershell
+.\venv\Scripts\python.exe tools\quantize_anima_int8.py
+```
+
+- **デフォルト入力**: `models\Stable-diffusion\anima29B_v10_bf16.safetensors`
+- **デフォルト出力**: `models\Stable-diffusion\anima29B_v10_int8_convrot.safetensors`（変換時間: 約 5.4 秒 / 5.44 GB → 3.37 GB）
+
+入出力パスや BF16 維持ブロックを変更する場合の例：
+
+```powershell
+.\venv\Scripts\python.exe tools\quantize_anima_int8.py `
+  --input models\Stable-diffusion\anima29B_v10_bf16.safetensors `
+  --output models\Stable-diffusion\anima29B_v10_int8_convrot.safetensors `
+  --keep-blocks 0,39 `
+  --groupsize 256
+```
+
+- **混合精度の構成**: Block 1〜38 の大型計算層（304 層：`self_attn.{q,k,v,output}_proj`, `cross_attn.{q,output}_proj`, `mlp.{layer1,layer2}`）を INT8 ConvRot 化し、外れ値の大きい Block 0 / 39 全層・`cross_attn.{k,v}_proj`・`adaln_modulation`・入出力層・`llm_adapter` は BF16 のまま維持します。
+- **WebUI での利用**: `webui-user.bat` の推奨引数（`--use-ck-attention --cuda-stream --cuda-malloc --pin-shared-memory`）で起動し、Checkpoint に `anima29B_v10_int8_convrot.safetensors` を選択します。ビルトインの `Spectrum Integrated` および `Sparse Attention Integrated` とも併用可能です。
+
+## 元モデル（BF16）との速度・精度比較
+
+計測環境: NVIDIA GeForce RTX 3070 (8GB VRAM) / PyTorch 2.14.0+cu130 / `comfy-kitchen 0.2.41` / 1024×1024 (`B=2`, CFG あり) / `--use-ck-attention`
+
+### 40 ブロック全層通し比較（最適化済み `anima.py` 上での BF16 vs 混合精度 INT8 ConvRot）
+
+| 指標 | BF16（元モデル） | 混合精度 INT8 ConvRot | 差分 / 改善 |
+|---|---:|---:|---:|
+| ファイルサイズ | 5.44 GB | **3.37 GB** | -2.07 GB |
+| モデルロード時間 | 3.65 秒 | **1.59 秒** | **2.30x** |
+| DiT VRAM 使用量 | 5.19 GB | **3.12 GB** | **-2.07 GB**（スワップ解消） |
+| ピーク VRAM | 5.96 GB | **3.89 GB** | **-2.07 GB** |
+| 1 ステップ計算時間 | 1346.4 ms | **643.0 ms** | **2.09x** |
+| 32 ステップ換算 | 約 43.1 秒 | **約 20.6 秒** | 約 22.5 秒短縮 |
+| 出力精度（対 BF16） | 基準 | コサイン類似度 **0.999848** / 相対 L2 誤差 **0.01443** / SQNR **36.81 dB** | — |
+
+※ Cross-Attention KV / 3D RoPE キャッシュによる再現誤差は `0.000000`（完全ロスレス）です。
+
+### 参考：単層（Block 20 実重み）での精度・速度比較（対 FP32 基準、`M=8192`）
+
+| 方式 | MLP1 (`2048→8192`) | MLP2 (`8192→2048`) | SQNR | コサイン類似度 |
+|---|---:|---:|---:|---:|
+| BF16 | 8.96 ms | 7.41 ms | 55.0–55.6 dB | 0.999998–0.999999 |
+| **INT8 ConvRot (`ck.int8_linear`)** | **2.52 ms** | **2.61 ms** | **37.8–41.6 dB** | **0.999917–0.999965** |
+| FP8 e4m3（参考・RTX 3070 非ネイティブ） | 6.47 ms | 6.93 ms | 26.1–30.8 dB | 0.998767–0.999587 |
+
+---
+
 <h1 align="center">Stable Diffusion WebUI Forge - Neo</h1>
 
 <p align="center"><sup>
