@@ -470,7 +470,8 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
 
             model = pre_func(model)
             load_state_dict(model, state_dict)
-            # model = post_func(model)
+            if hasattr(model, "post_load_optimize"):
+                model.post_load_optimize()
 
             model.config = unet_config
             model.storage_dtype = storage_dtype

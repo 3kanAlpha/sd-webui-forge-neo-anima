@@ -165,7 +165,7 @@ class VAE:
             if hasattr(model.decoder, "head"):
                 self.output_channels = int(model.decoder.head[-1].out_channels)  # 3 | 4
 
-            striped = hasattr(model, "conv1") and hasattr(model, "conv2")
+            striped = (hasattr(model, "conv1") and hasattr(model, "conv2")) or (hasattr(model, "quant_conv") and hasattr(model, "post_quant_conv"))
             self.memory_used_encode = lambda shape, dtype: (400 if striped and shape[2] == 1 else 1500 if shape[2] <= 4 else 6000) * shape[3] * shape[4] * memory_management.dtype_size(dtype)
             self.memory_used_decode = lambda shape, dtype: (600 if striped and shape[2] == 1 else 2200 if shape[2] <= 4 else 7000) * shape[3] * shape[4] * (8 * 8) * memory_management.dtype_size(dtype)
 

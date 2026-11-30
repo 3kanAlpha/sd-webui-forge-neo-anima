@@ -3,6 +3,7 @@
 import logging
 import math
 from functools import wraps
+from typing import Optional
 
 import torch
 from einops import rearrange, repeat
@@ -77,6 +78,14 @@ if memory_management.sage_enabled():
                     out = sageattn3_blackwell(q, k, v, is_causal=is_causal, attn_mask=attn_mask)
                     return out.transpose(1, 2) if tensor_layout == "NHD" else out
 
+    @torch.library.custom_op("sage_attention::sageattn_op", mutates_args=())
+    def _sage_attn_op(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: Optional[torch.Tensor] = None, tensor_layout: str = "HND") -> torch.Tensor:
+        return sageattn(q, k, v, attn_mask=mask, is_causal=False, tensor_layout=tensor_layout)
+
+    @_sage_attn_op.register_fake
+    def _sage_attn_fake(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: Optional[torch.Tensor] = None, tensor_layout: str = "HND") -> torch.Tensor:
+        return q.new_empty(q.shape)
+
 
 if memory_management.flash_enabled():
     from flash_attn import flash_attn_func
@@ -108,11 +117,18 @@ if memory_management.ck_enabled():
 
         return q, k, v, mask, b, dim_head
 
+    @torch.library.custom_op("comfy_kitchen::int8_attention_op", mutates_args=())
+    def _ck_int8_attn_op(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: Optional[float] = None, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return ck.int8_attention(q, k, v, scale=scale, attn_mask=mask)
+
+    @_ck_int8_attn_op.register_fake
+    def _ck_int8_attn_fake(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: Optional[float] = None, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return q.new_empty(q.shape)
+
     @wrap_attn
-    @torch.compiler.disable
     def attention_comfy_kitchen_int8(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
         q, k, v, mask, b, dim_head = _comfy_kitchen_int8_inputs(q, k, v, heads, mask, skip_reshape, kwargs.get("enable_gqa", False))
-        out = ck.int8_attention(q, k, v, scale=kwargs.get("scale", None), attn_mask=mask)
+        out = _ck_int8_attn_op(q, k, v, scale=kwargs.get("scale", None), mask=mask)
         if not skip_output_reshape:
             out = out.transpose(1, 2).reshape(b, -1, heads * dim_head)
         return out
@@ -308,7 +324,6 @@ def attention_pytorch(q, k, v, heads, mask=None, attn_precision=None, skip_resha
 
 
 @wrap_attn
-@torch.compiler.disable
 def attention_sage(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
     in_dtype = v.dtype
     if torch.float32 in (q.dtype, k.dtype, v.dtype):
@@ -336,7 +351,7 @@ def attention_sage(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=
 
     try:
         if not _fallback:
-            out = sageattn(q, k, v, attn_mask=mask, is_causal=False, tensor_layout=tensor_layout).to(in_dtype)
+            out = _sage_attn_op(q, k, v, mask=mask, tensor_layout=tensor_layout).to(in_dtype)
     except Exception as e:
         logger.error(f"Error running sageattn: {e}")
         _fallback = True
