@@ -117,6 +117,21 @@ class SpectrumForForge(scripts.Script):
                 )
 
         self.infotext_fields = [
+            PasteField(
+                enable,
+                lambda d: any(
+                    k in d
+                    for k in (
+                        "spec_w",
+                        "spec_m",
+                        "spec_lam",
+                        "spec_window_size",
+                        "spec_flex_window",
+                        "spec_warmup_steps",
+                        "spec_stop_caching_step",
+                    )
+                ),
+            ),
             PasteField(w, "spec_w"),
             PasteField(m, "spec_m"),
             PasteField(lam, "spec_lam"),
@@ -125,7 +140,7 @@ class SpectrumForForge(scripts.Script):
             PasteField(warmup_steps, "spec_warmup_steps"),
             PasteField(stop_caching_step, "spec_stop_caching_step"),
         ]
-        self.paste_field_names = [field.label for field in self.infotext_fields]
+        self.paste_field_names = [field.label for field in self.infotext_fields if field.label]
 
         return [enable, w, m, lam, window_size, flex_window, warmup_steps, stop_caching_step]
 
