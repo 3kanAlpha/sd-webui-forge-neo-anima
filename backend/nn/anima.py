@@ -15,7 +15,7 @@ from einops.layers.torch import Rearrange
 from torch import nn
 from torchvision.transforms import InterpolationMode, functional
 
-from backend.args import dynamic_args
+from backend.args import args as cmd_args, dynamic_args
 from backend.attention import attention_function
 from backend.memory_management import is_device_mps
 from backend.operations import (
@@ -278,6 +278,7 @@ class SelfCrossAttention(nn.Module):
         context: Optional[torch.Tensor] = None,
         rope_emb: Optional[torch.Tensor] = None,
         reuse_kv: bool = False,
+        kv_slice: Optional[slice | list[int]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, L, _ = x.shape
         H, D = self.n_heads, self.head_dim
@@ -305,13 +306,22 @@ class SelfCrossAttention(nn.Module):
             return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
 
         q = self.q_norm(self.q_proj(x).view(B, L, H, D)).transpose(1, 2)
-        if reuse_kv and self._cached_kv is not None:
-            k, v = self._cached_kv
+        cached = self._cached_kv
+        if reuse_kv and cached is not None and cached[0].dtype == q.dtype and cached[0].device == q.device:
+            k_full, v_full = cached
+            if kv_slice is None:
+                k, v = k_full, v_full
+            elif isinstance(kv_slice, slice):
+                k, v = k_full[kv_slice], v_full[kv_slice]
+            else:
+                k, v = k_full[kv_slice].contiguous(), v_full[kv_slice].contiguous()
         else:
             src = x if context is None else context
+            if src.dtype != q.dtype:
+                src = src.to(q.dtype)
             k = self.k_norm(self.k_proj(src).reshape(B, -1, H, D)).transpose(1, 2).contiguous()
             v = self.v_proj(src).reshape(B, -1, H, D).transpose(1, 2).contiguous()
-            if context is not None:
+            if context is not None and kv_slice is None:
                 self._cached_kv = (k, v)
         return q, k, v
 
@@ -322,8 +332,9 @@ class SelfCrossAttention(nn.Module):
         rope_emb: Optional[torch.Tensor] = None,
         transformer_options: Optional[dict] = {},
         reuse_kv: bool = False,
+        kv_slice: Optional[slice | list[int]] = None,
     ) -> torch.Tensor:
-        q, k, v = self.compute_qkv(x, context, rope_emb=rope_emb, reuse_kv=reuse_kv)
+        q, k, v = self.compute_qkv(x, context, rope_emb=rope_emb, reuse_kv=reuse_kv, kv_slice=kv_slice)
         result = attention_function(q, k, v, self.n_heads, skip_reshape=True, transformer_options=transformer_options)
         return self.output_dropout(self.output_proj(result))
 
@@ -336,8 +347,9 @@ class SelfCrossAttention(nn.Module):
         rope_emb: Optional[torch.Tensor] = None,
         transformer_options: Optional[dict] = {},
         reuse_kv: bool = False,
+        kv_slice: Optional[slice | list[int]] = None,
     ) -> torch.Tensor:
-        q, k, v = self.compute_qkv(x, context, rope_emb=rope_emb, reuse_kv=reuse_kv)
+        q, k, v = self.compute_qkv(x, context, rope_emb=rope_emb, reuse_kv=reuse_kv, kv_slice=kv_slice)
         result = attention_function(q, k, v, self.n_heads, skip_reshape=True, transformer_options=transformer_options)
         if self.has_dropout:
             out = self.output_dropout(self.output_proj(result))
@@ -472,6 +484,17 @@ class Block(nn.Module):
             nn.Linear(x_dim, adaln_lora_dim, bias=False),
             nn.Linear(adaln_lora_dim, 3 * x_dim, bias=False),
         )
+        self._fp16_fast: bool = False
+
+    def enable_fp16_fast(self) -> bool:
+        for p in self.parameters():
+            if isinstance(p, QuantizedTensor) or isinstance(p.data, QuantizedTensor):
+                return False
+            if p.dtype is not torch.bfloat16:
+                return False
+        self.half()
+        self._fp16_fast = True
+        return True
 
     @staticmethod
     def _unpack_mod(mod: torch.Tensor, spatial_hw: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -486,7 +509,7 @@ class Block(nn.Module):
             gate.repeat_interleave(spatial_hw, dim=1),
         )
 
-    def forward(
+    def _forward_inner(
         self,
         x: torch.Tensor,
         emb_B_T_D: torch.Tensor,
@@ -496,6 +519,7 @@ class Block(nn.Module):
         extra_per_block_pos_emb: Optional[torch.Tensor] = None,
         transformer_options: Optional[dict] = {},
         reuse_cross_kv: bool = False,
+        kv_slice: Optional[slice | list[int]] = None,
         spatial_hw: int = 1,
     ) -> torch.Tensor:
         compute_dtype = emb_B_T_D.dtype
@@ -534,6 +558,7 @@ class Block(nn.Module):
             rope_emb=rope_emb_L_1_1_D,
             transformer_options=transformer_options,
             reuse_kv=reuse_cross_kv,
+            kv_slice=kv_slice,
         )
 
         norm_x = _fn(x, self.layer_norm_mlp, scale_mlp, shift_mlp)
@@ -541,6 +566,66 @@ class Block(nn.Module):
             norm_x = norm_x.to(compute_dtype)
         x = self.mlp.forward_gated_residual(norm_x, x, gate_mlp)
         return x
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        emb_B_T_D: torch.Tensor,
+        crossattn_emb: torch.Tensor,
+        rope_emb_L_1_1_D: Optional[torch.Tensor] = None,
+        adaln_lora_B_T_3D: Optional[torch.Tensor] = None,
+        extra_per_block_pos_emb: Optional[torch.Tensor] = None,
+        transformer_options: Optional[dict] = {},
+        reuse_cross_kv: bool = False,
+        kv_slice: Optional[slice | list[int]] = None,
+        spatial_hw: int = 1,
+    ) -> torch.Tensor:
+        if (
+            self._fp16_fast
+            and x.is_cuda
+            and x.dtype is torch.bfloat16
+            and self.mlp.layer1.weight.dtype is torch.float16
+        ):
+            orig_dtype = x.dtype
+            x_h = x.half()
+            emb_h = emb_B_T_D.half()
+            adaln_h = adaln_lora_B_T_3D.half() if adaln_lora_B_T_3D is not None else None
+            extra_h = extra_per_block_pos_emb.half() if extra_per_block_pos_emb is not None else None
+            ctx_h = crossattn_emb if reuse_cross_kv else crossattn_emb.half()
+            has_fp16_accum = hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation")
+            prev_fp16_accum = torch.backends.cuda.matmul.allow_fp16_accumulation if has_fp16_accum else False
+            if has_fp16_accum and not prev_fp16_accum:
+                torch.backends.cuda.matmul.allow_fp16_accumulation = True
+            try:
+                out_h = self._forward_inner(
+                    x_h,
+                    emb_h,
+                    ctx_h,
+                    rope_emb_L_1_1_D=rope_emb_L_1_1_D,
+                    adaln_lora_B_T_3D=adaln_h,
+                    extra_per_block_pos_emb=extra_h,
+                    transformer_options=transformer_options,
+                    reuse_cross_kv=reuse_cross_kv,
+                    kv_slice=kv_slice,
+                    spatial_hw=spatial_hw,
+                )
+            finally:
+                if has_fp16_accum and not prev_fp16_accum:
+                    torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_accum
+            return out_h.to(orig_dtype)
+
+        return self._forward_inner(
+            x,
+            emb_B_T_D,
+            crossattn_emb,
+            rope_emb_L_1_1_D=rope_emb_L_1_1_D,
+            adaln_lora_B_T_3D=adaln_lora_B_T_3D,
+            extra_per_block_pos_emb=extra_per_block_pos_emb,
+            transformer_options=transformer_options,
+            reuse_cross_kv=reuse_cross_kv,
+            kv_slice=kv_slice,
+            spatial_hw=spatial_hw,
+        )
 
 
 class Anima(nn.Module):
@@ -612,9 +697,17 @@ class Anima(nn.Module):
 
         self.t_embedding_norm = nn.RMSNorm(model_channels, eps=1e-6)
         self._cached_context: Optional[torch.Tensor] = None
+        self._cached_context_keys: Optional[tuple] = None
+        self._cached_context_refs: Optional[tuple] = None
+        self._cached_context_ranges: Optional[dict[tuple, tuple[int, int]]] = None
+        self._cached_context_total_bs: int = 0
 
     def _apply(self, fn):
         self._cached_context = None
+        self._cached_context_keys = None
+        self._cached_context_refs = None
+        self._cached_context_ranges = None
+        self._cached_context_total_bs = 0
         return super()._apply(fn)
 
     def post_load_optimize(self):
@@ -622,7 +715,75 @@ class Anima(nn.Module):
         for block in self.blocks:
             if block.self_attn.fuse_qkv():
                 fused += 1
+        if (
+            cmd_args.fast_fp16
+            and torch.cuda.is_available()
+            and any(isinstance(b.mlp.layer1.weight, QuantizedTensor) for b in self.blocks)
+        ):
+            for block in self.blocks:
+                if not isinstance(block.mlp.layer1.weight, QuantizedTensor):
+                    block.enable_fp16_fast()
         return fused
+
+    def _resolve_cross_kv_cache(
+        self,
+        crossattn_emb: torch.Tensor,
+        transformer_options: dict,
+    ) -> tuple[bool, Optional[slice | list[int]]]:
+        cache_key = transformer_options.get("crossattn_cache_key")
+        last_kv = self.blocks[-1].cross_attn._cached_kv
+        has_block_kv = last_kv is not None and last_kv[0].shape[0] == self._cached_context_total_bs
+
+        if cache_key is not None:
+            if has_block_kv and self._cached_context_keys == cache_key:
+                return True, None
+            if has_block_kv and self._cached_context_ranges is not None and all(k in self._cached_context_ranges for k in cache_key):
+                ranges = [self._cached_context_ranges[k] for k in cache_key]
+                if len(ranges) == 1:
+                    start, end = ranges[0]
+                    return True, slice(start, end)
+                is_contiguous = all(ranges[idx][1] == ranges[idx + 1][0] for idx in range(len(ranges) - 1))
+                if is_contiguous:
+                    return True, slice(ranges[0][0], ranges[-1][1])
+                indices: list[int] = []
+                for start, end in ranges:
+                    indices.extend(range(start, end))
+                return True, indices
+
+            ranges_map: dict[tuple, tuple[int, int]] = {}
+            offset = 0
+            for k in cache_key:
+                chunk_bs = k[3]
+                if k not in ranges_map:
+                    ranges_map[k] = (offset, offset + chunk_bs)
+                offset += chunk_bs
+            self._cached_context_keys = cache_key
+            self._cached_context_refs = transformer_options.get("crossattn_cache_refs")
+            self._cached_context_ranges = ranges_map
+            self._cached_context_total_bs = offset
+            self._cached_context = None
+            return False, None
+
+        # Fallback path for direct standalone forward() calls without Forge sampling metadata.
+        cached = self._cached_context
+        if has_block_kv and cached is not None and crossattn_emb.dtype == cached.dtype and crossattn_emb.device == cached.device:
+            if crossattn_emb is cached:
+                return True, None
+            if crossattn_emb.shape == cached.shape and bool(torch.equal(crossattn_emb, cached)):
+                return True, None
+            if (
+                crossattn_emb.shape[0] < cached.shape[0]
+                and crossattn_emb.shape[1:] == cached.shape[1:]
+                and bool(torch.equal(crossattn_emb, cached[: crossattn_emb.shape[0]]))
+            ):
+                return True, slice(0, crossattn_emb.shape[0])
+
+        self._cached_context = crossattn_emb.detach().clone()
+        self._cached_context_keys = None
+        self._cached_context_refs = None
+        self._cached_context_ranges = None
+        self._cached_context_total_bs = crossattn_emb.shape[0]
+        return False, None
 
     def prepare_embedded_sequence(self, x_B_C_T_H_W: torch.Tensor, padding_mask: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         if padding_mask is None:
@@ -662,42 +823,37 @@ class Anima(nn.Module):
         x_B_T_H_W_D, rope_emb_L_1_1_D, extra_pos_emb_None = self.prepare_embedded_sequence(x_B_C_T_H_W, padding_mask=padding_mask)
         B, T, H, W, D = x_B_T_H_W_D.shape
 
+        transformer_options = kwargs.get("transformer_options")
+        transformer_options = {} if transformer_options is None else transformer_options.copy()
+
         if timesteps_B_T.ndim == 1:
             timesteps_B_T = timesteps_B_T.unsqueeze(1)
-        if timesteps_B_T.shape[0] > 1 and timesteps_B_T.shape[1] == 1 and bool((timesteps_B_T == timesteps_B_T[:1]).all()):
-            timesteps_in = timesteps_B_T[:1]
+        if timesteps_B_T.shape[0] > 1 and timesteps_B_T.shape[1] == 1:
+            if transformer_options.get("uniform_timestep", False) or bool((timesteps_B_T == timesteps_B_T[:1]).all()):
+                timesteps_in = timesteps_B_T[:1]
+            else:
+                timesteps_in = timesteps_B_T
         else:
             timesteps_in = timesteps_B_T
 
         t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder[1](self.t_embedder[0](timesteps_in).to(x_B_T_H_W_D.dtype))
         t_embedding_B_T_D = self.t_embedding_norm(t_embedding_B_T_D)
 
-        reuse_cross_kv = (
-            self._cached_context is not None
-            and (
-                crossattn_emb is self._cached_context
-                or (
-                    crossattn_emb.shape == self._cached_context.shape
-                    and crossattn_emb.dtype == self._cached_context.dtype
-                    and crossattn_emb.device == self._cached_context.device
-                    and bool(torch.equal(crossattn_emb, self._cached_context))
-                )
-            )
-        )
-        if not reuse_cross_kv:
-            self._cached_context = crossattn_emb.detach().clone()
-
-        transformer_options = kwargs.get("transformer_options")
-        transformer_options = {} if transformer_options is None else transformer_options.copy()
+        reuse_cross_kv, cross_kv_slice = self._resolve_cross_kv_cache(crossattn_emb, transformer_options)
 
         # Keep residual stream in fp32 only for fp16 compute_dtype; run blocks in flat 3D (B, L, D).
         x_3d = x_B_T_H_W_D.reshape(B, T * H * W, D)
         if x_3d.dtype is torch.float16:
             x_3d = x_3d.float()
 
+        fbc_handler = transformer_options.get("anima_fbc_handler")
         spatial_hw = H * W
+        x_after_b0: Optional[torch.Tensor] = None
+        fbc_skipped = False
+
         for i, block in enumerate(self.blocks):
             transformer_options["block_index"] = i
+            x_before = x_3d if (i == 0 and fbc_handler is not None) else None
             x_3d = block(
                 x_3d,
                 t_embedding_B_T_D,
@@ -707,8 +863,19 @@ class Anima(nn.Module):
                 extra_per_block_pos_emb=extra_pos_emb_None,
                 transformer_options=transformer_options,
                 reuse_cross_kv=reuse_cross_kv,
+                kv_slice=cross_kv_slice,
                 spatial_hw=spatial_hw,
             )
+            if i == 0 and fbc_handler is not None:
+                cached_rest = fbc_handler.check_after_first_block(x_3d, x_before, transformer_options)
+                if cached_rest is not None:
+                    x_3d = x_3d + cached_rest.to(dtype=x_3d.dtype)
+                    fbc_skipped = True
+                    break
+                x_after_b0 = x_3d
+
+        if fbc_handler is not None and not fbc_skipped and x_after_b0 is not None:
+            fbc_handler.update_residual(x_3d - x_after_b0, transformer_options)
 
         if x_3d.dtype != crossattn_emb.dtype:
             x_3d = x_3d.to(crossattn_emb.dtype)

@@ -40,7 +40,14 @@ class ConditionNoiseShape(Condition):
 
 
 class ConditionCrossAttn(Condition):
-    pass
+    def process_cond(self, batch_size, device, **kwargs):
+        src = self.cond
+        out = super().process_cond(batch_size, device, **kwargs)
+        if isinstance(src, torch.Tensor):
+            ver = None if src.is_inference() else src._version
+            out._source_tensor = src
+            out._source_key = (id(src), src.data_ptr(), ver, batch_size, tuple(src.shape), src.dtype)
+        return out
 
 
 class ConditionConstant(Condition):

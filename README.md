@@ -1,7 +1,7 @@
 # sd-webui-forge-neo for Anima-2.9B
 
 RTX 3070（8GB VRAM / Ampere `sm_86`）向けに、Anima-2.9B の画像生成を出力精度を極力維持したまま軽量化・高速化したフォークです。  
-主な変更点は、**混合精度 INT8（ConvRot）量子化**・**Fused QKV**・**Cross-Attention KV / 3D RoPE キャッシュ**・`comfy-kitchen` カーネル融合（`ck.adaln` / `ck.int8_linear` / `ck.int8_attention`）・`Qwen2DVAE` の VRAM 見積もり修正です。
+主な変更点は、**混合精度 INT8（ConvRot）量子化**・**Fused QKV**・**Cross-Attention KV（`B=2→B=1` スライス再利用対応）/ 3D RoPE キャッシュ**・`comfy-kitchen` カーネル融合（`ck.adaln` / `ck.int8_linear` / `ck.int8_attention`）・**`First-Block Cache Integrated` / `CFG Cache Integrated`**・`--fast-fp16` 時の Block 0/39 実行時 FP16 化・`Qwen2DVAE` の VRAM 見積もり修正です。
 
 ## 量子化モデル作成スクリプトの使い方
 
@@ -25,7 +25,7 @@ RTX 3070（8GB VRAM / Ampere `sm_86`）向けに、Anima-2.9B の画像生成を
 ```
 
 - **混合精度の構成**: Block 1〜38 の大型計算層（304 層：`self_attn.{q,k,v,output}_proj`, `cross_attn.{q,output}_proj`, `mlp.{layer1,layer2}`）を INT8 ConvRot 化し、外れ値の大きい Block 0 / 39 全層・`cross_attn.{k,v}_proj`・`adaln_modulation`・入出力層・`llm_adapter` は BF16 のまま維持します。
-- **WebUI での利用**: `webui-user.bat` の推奨引数（`--use-ck-attention --cuda-stream --cuda-malloc --pin-shared-memory`）で起動し、Checkpoint に `anima29B_v10_int8_convrot.safetensors` を選択します。ビルトインの `Spectrum Integrated` および `Sparse Attention Integrated` とも併用可能です。
+- **WebUI での利用**: `webui-user.bat` の推奨引数（`--use-ck-attention --cuda-stream --cuda-malloc --pin-shared-memory`）で起動し、Checkpoint に `anima29B_v10_int8_convrot.safetensors` を選択します。ビルトインの `First-Block Cache Integrated`・`CFG Cache Integrated`・`Spectrum Integrated`・`Sparse Attention Integrated` と併用可能です。
 
 ## 元モデル（BF16）との速度・精度比較
 
@@ -52,6 +52,39 @@ RTX 3070（8GB VRAM / Ampere `sm_86`）向けに、Anima-2.9B の画像生成を
 | BF16 | 8.96 ms | 7.41 ms | 55.0–55.6 dB | 0.999998–0.999999 |
 | **INT8 ConvRot (`ck.int8_linear`)** | **2.52 ms** | **2.61 ms** | **37.8–41.6 dB** | **0.999917–0.999965** |
 | FP8 e4m3（参考・RTX 3070 非ネイティブ） | 6.47 ms | 6.93 ms | 26.1–30.8 dB | 0.998767–0.999587 |
+
+## 追加高速化機能（精度優先）と実測ベンチマーク
+
+既存の混合精度 INT8（ConvRot）チェックポイントをそのまま使いつつ、以下の追加最適化を実装しています（`presets.py` の既定値は変更していません）。
+
+- **コアのロスレス最適化（常時有効・誤差 `0.000000`）**:
+  - 毎ステップの GPU→CPU 同期（`timesteps` 一致判定および `torch.equal`）を軽量メタデータ比較へ置換。
+  - CFG-Cache / NGMS / Spectrum 併用時の `B=2 → B=1` 遷移でもキャッシュ済み Cross-Attention KV の Cond スライスを再利用し、KV 再計算を全ステップ通して初回 1 回のみに削減。
+- **`First-Block Cache Integrated`（新規ビルトイン拡張）**:
+  - Block 0 の出力残差の相対 L1 変化が閾値未満のステップだけ Block 1〜39 をスキップし、直前残差を再利用（Cond / Uncond ストリーム別に管理するため CFG-Cache と併用可能）。infotext 保存・復元対応。
+- **`CFG Cache Integrated`（新規ビルトイン拡張）**:
+  - 中盤〜終盤の指定区間で CFG ガイダンス差分（`cond_denoised - uncond_denoised`）を再利用し、Uncond 推論を省いて `B=1`（Cond のみ）で実行。infotext 保存・復元対応。
+- **Block 0 / 39 の実行時 FP16 化（`--fast-fp16` 指定時のみ有効・チェックポイント無変更）**:
+  - 起動引数に `--fast-fp16` を追加すると、BF16 維持ブロック（Block 0 / 39）を実行時に FP16＋cuBLAS FP16 累算で処理し、約 1 秒/32 steps 追加短縮します（精度最優先の既定動作では BF16 を維持）。
+
+### 実画像生成ベンチマーク（`Euler` + `SGM Uniform` / 1024×1024）
+
+計測条件: RTX 3070 (8GB) / `anima29B_v10_int8_convrot.safetensors` + `Qwen3-0.6B` + `Qwen2D VAE` / `CFG=4.0`, `Shift=3.0` / 基準は同条件 32 steps（Block 0/39 BF16・キャッシュ無効）の 1024×1024 デコード画像
+
+| 設定（`Euler` + `SGM Uniform`） | DiT 時間 | 速度比 | SSIM | PSNR | MAE (/255) | Latent 類似度 | 備考 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| ベースライン（32 steps・キャッシュなし） | 20.35 秒 | 1.00x | 1.0000 | ∞ | 0.00 | 1.000000 | 基準 |
+| **`FBC` 単独（既定: `thr=0.045, max=1, warmup=6, end=0.85`, 32st）** | **17.59 秒** | **1.16x** | **0.9599** | **29.08 dB** | **3.68** | **0.997676** | **最高精度（5st スキップ）** |
+| **`CFG-Cache` 単独（`int=2, 0.25–0.90`, 32st）** | **17.09 秒** | **1.19x** | **0.9189** | **24.23 dB** | **6.09** | **0.990209** | KV 再計算 1 回のみ |
+| `CFG-Cache` 単独（`int=2, 0.25–1.00`, 32st） | 16.83 秒 | 1.21x | 0.9178 | 24.21 dB | 6.14 | 0.990142 | 終盤まで適用 |
+| **`FBC (既定)` + `CFG-Cache (0.25–0.90)`（32st）** | **15.98 秒** | **1.27x** | **0.9169** | **24.33 dB** | **6.20** | **0.990117** | **精度・速度バランス推奨** |
+| `FBC (thr=0.055, w=4, e=0.90)` + `CFG-Cache (0.25–0.90)`（32st） | 13.55 秒 | 1.50x | 0.8485 | 20.54 dB | 11.57 | 0.976433 | 10st スキップ・高速寄り |
+| 24 steps 単独（キャッシュなし） | 15.44 秒 | 1.32x | 0.8666 | 21.54 dB | 10.34 | 0.980917 | ステップ削減のみ |
+| **24 steps + `CFG-Cache (int=2, 0.25–0.90)`** | **12.97 秒** | **1.57x** | **0.8539** | **20.44 dB** | **11.54** | **0.977986** | **ステップ削減併用** |
+| （参考）`--fast-fp16`（Block 0/39 FP16 化のみ, 32st） | 19.33 秒 | 1.07x | 0.9164 | 23.85 dB | 6.28 | 0.990649 | 同セッション基準 20.59 秒比 |
+
+- **精度最優先のおすすめ**: `First-Block Cache Integrated`（既定値: `thr=0.045, max=1, warmup=6, end=0.85`）単体で **SSIM 0.960 / PSNR 29.1 dB** のまま **1.16x**、さらに `CFG Cache Integrated`（既定値: `int=2, 0.25–0.90`）を併用すると **SSIM 0.917 / PSNR 24.3 dB** で **1.27x**（24 steps 単独より高精度かつほぼ同速）。
+- **さらなる時短**: `Euler` + `SGM Uniform` の **24 steps** に `CFG Cache Integrated` を併用すると **12.97 秒（1.57x、元 BF16 43.1 秒比で約 3.3x）** まで短縮できます。
 
 ---
 

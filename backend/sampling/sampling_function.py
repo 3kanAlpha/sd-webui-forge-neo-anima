@@ -249,6 +249,19 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options):
             patches = p.patches
 
         batch_chunks = len(cond_or_uncond)
+        crossattn_cache_key = []
+        crossattn_cache_refs = []
+        for cond_dict in c:
+            ca = cond_dict.get("c_crossattn")
+            src_key = getattr(ca, "_source_key", None)
+            src_tensor = getattr(ca, "_source_tensor", None)
+            if src_key is not None and src_tensor is not None:
+                crossattn_cache_key.append(src_key)
+                crossattn_cache_refs.append(src_tensor)
+            else:
+                crossattn_cache_key = None
+                crossattn_cache_refs = None
+                break
         input_x = torch.cat(input_x)
         c = cond_cat(c)
         batch_indices = first[0].batch_indices
@@ -258,6 +271,11 @@ def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options):
         transformer_options = {}
         if "transformer_options" in model_options:
             transformer_options = model_options["transformer_options"].copy()
+
+        if crossattn_cache_key is not None:
+            transformer_options["crossattn_cache_key"] = tuple(crossattn_cache_key)
+            transformer_options["crossattn_cache_refs"] = tuple(crossattn_cache_refs)
+        transformer_options["uniform_timestep"] = batch_timestep.shape[0] == 1
 
         if patches is not None:
             if "patches" in transformer_options:
