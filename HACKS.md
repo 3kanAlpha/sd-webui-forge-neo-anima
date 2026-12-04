@@ -224,13 +224,18 @@ flowchart TD
 - ハンドラは、前回評価時の Block 0 残差 `prev_b0_res` との相対 L1 変化量
   $$\text{rel\_L1} = \frac{\mathrm{mean}(|\text{cur} - \text{prev}|)}{\max(\mathrm{mean}(|\text{prev}|), 10^{-6})}$$
   を算出し、累積変化量 `accum_diff` に加算します。
-- 以下の条件をすべて満たす場合、**Block 1〜39 の実行をすべてスキップ**し、直近のフル評価時に保存しておいた残差 `cached_rest = x_after_b39 - x_after_b0` を `x_3d` に加算してループを抜けます。
+- 以下の条件をすべて満たす場合、**Block 1〜39 の実行をすべてスキップ**し、直近のフル評価履歴から残差を復元して `x_3d` に加算しループを抜けます。
   1. 現在のステップが有効ウィンドウ内: `warmup_steps <= step_idx < ceil(total_steps * end_percent)` かつ `threshold > 0`
-  2. 該当ストリームの `prev_b0_res` と `cached_rest` が存在し、形状が一致
+  2. 該当ストリームの `prev_b0_res` と `rest_history` が存在し、形状が一致
   3. 連続スキップ回数 `consecutive_skips < max_consecutive`
   4. 累積相対 L1 変化量 `accum_diff < threshold`
+- **高次外挿（`order = 0 / 1 / 2`, 既定 `1`）**:
+  - ストリームごとに直近最大 `order + 1` 点のフル評価履歴 `(sigma, rest_res)` を保持します。
+  - `order == 0` は直近残差の単純再利用（従来動作と完全互換）。
+  - `order >= 1` は `sigma` 軸上の非等間隔 Newton / Lagrange 重み（FP64 計算・重み和 `1.0`）により残差を外挿します。中間隠れ状態の高周波振動によるオーバーシュートを防ぐため、弱ダンピング（`damp1 = 0.35`, `damp2 = 0.15`）・連続スキップ時の減衰（`0.5 ** prev_skips`）・外挿比クランプ（`max_step_ratio = 2.0`）を組み込んでいます。
+  - 過去の infotext（`fbc_order` キーなし）を復元した場合は自動的に `order = 0`（従来互換）へフォールバックします。
 - **Cond / Uncond ストリーム別管理**:
-  - `transformer_options["cond_or_uncond"]` を参照して Cond / Uncond ストリームごとに独立したキャッシュ・累積変化量・連続スキップ数を保持します。
+  - `transformer_options["cond_or_uncond"]` を参照して Cond / Uncond ストリームごとに独立した履歴・累積変化量・連続スキップ数を保持します。
   - これにより、`B=2`（Cond+Uncond）と `B=1`（Cond のみ）が混在する **CFG-Cache / NGMS / 非バッチ CFG と安全に併用可能** です。
 - **自動リセット**: sigma 値の増加（新規生成や Hires.fix 開始）または空間解像度の変化を検出すると自動で `reset()` します。
 
@@ -242,6 +247,7 @@ flowchart TD
 | Max Consecutive Skips | `fbc_max_skips` | `1` | `1`–`4` | 連続スキップ上限（`1` は最高精度・2 連続スキップなし） |
 | Warmup Steps | `fbc_warmup` | `6` | `1`–`24` | 序盤に全ブロックを実行するステップ数 |
 | Stop Caching At | `fbc_end` | `0.85` | `0.50`–`1.00` | キャッシュを終了し終盤を全ブロック実行に戻す進捗割合 |
+| Extrapolation Order | `fbc_order` | `1` | `0`–`2` | 外挿次数（`0`: 従来の 0 次再利用 / `1`: 弱ダンピング線形外挿・推奨 / `2`: 弱ダンピング 2 次外挿） |
 
 ---
 
@@ -255,11 +261,15 @@ flowchart TD
 - Forge の `add_sampler_pre_cfg_function(pre_cfg)` と `set_model_sampler_cfg_function(cfg_fn)` を使って CFG 計算をフックします（既存の `sampler_cfg_function` が設定されている場合はラップして呼び出すため、`RescaleCFG` 等とも共存可能）。
 - 指定区間（`ceil(total_steps * start_percent) <= step_idx < ceil(total_steps * end_percent)`）において、`interval` ステップごとに 1 回フル CFG（`B=2`: Cond + Uncond）を実行し、ガイダンス差分
   $$\Delta = \text{cond\_denoised} - \text{uncond\_denoised}$$
-  を `cached_delta` に保存します。
+  を直近最大 `order + 1` 点の履歴 `history: list[tuple[float, Tensor]]` に保存します。
 - その間の `interval - 1` ステップでは、`pre_cfg` が `uncond` を `None` に差し替えて DiT を **`B=1`（Cond のみ）** で実行させます。
-- `cfg_fn` 側では、保存済みの `cached_delta` から等価な Uncond 予測を
-  $$\text{eff\_uncond\_denoised} = \text{cond\_denoised} - \text{delta\_scale} \cdot \Delta$$
-  として復元し、通常どおり CFG（またはラップ先の `prev_cfg_fn`）を適用します。
+- `cfg_fn` 側では、保存済みの履歴から現在 `sigma` に対するガイダンス差分 $\hat{\Delta}$ を復元し、等価な Uncond 予測を
+  $$\text{eff\_uncond\_denoised} = \text{cond\_denoised} - \text{delta\_scale} \cdot \hat{\Delta}$$
+  として通常どおり CFG（またはラップ先の `prev_cfg_fn`）を適用します。
+- **高次外挿（`order = 0 / 1 / 2`, 既定 `1`）**:
+  - `order == 0` は直近 $\Delta$ の単純再利用（従来動作と完全互換）。
+  - `order >= 1` は `sigma` 軸上の非等間隔 Newton / Lagrange 重みにより $\hat{\Delta}$ を外挿します（`order=1`: `damp1 = 0.45`、`order=2`: `damp1 = 0.55, damp2 = 0.20`、`interval >= 3` の 2 ステップ目以降は `0.5` 減衰、外挿比クランプ `2.5`）。
+  - 過去の infotext（`cfg_cache_order` キーなし）を復元した場合は自動的に `order = 0`（従来互換）へフォールバックします。
 - 前述の **Cross-Attention KV スライス再利用** と組み合わせることで、`B=2 → B=1` に切り替わっても KV 再計算が一切発生しません。また、すでに `uncond is None` のステップ（NGMS 適用中など）は干渉せずそのまま通過します。
 
 #### UI パラメータと infotext キー
@@ -267,9 +277,10 @@ flowchart TD
 | UI ラベル | infotext キー | 既定値 | 範囲 | 説明 |
 |---|---|---:|---|---|
 | Full CFG Interval | `cfg_cache_interval` | `2` | `2`–`4` | フル CFG を実行する間隔（`2` = 2 ステップに 1 回で最高精度） |
-| Cached Guidance Scale | `cfg_cache_scale` | `1.00` | `0.80`–`1.10` | 再利用するガイダンス差分への係数（`0.95` 等でやや緩和） |
+| Cached Guidance Scale | `cfg_cache_scale` | `1.00` | `0.80`–`1.10` | 再利用・外挿するガイダンス差分への係数（`0.95` 等でやや緩和） |
 | Start Caching At | `cfg_cache_start` | `0.25` | `0.05`–`0.80` | 序盤の構図形成後にキャッシュを開始する進捗割合 |
 | Stop Caching At | `cfg_cache_end` | `0.90` | `0.50`–`1.00` | 終盤の細部仕上げ前にキャッシュを終了する進捗割合 |
+| Extrapolation Order | `cfg_cache_order` | `1` | `0`–`2` | 外挿次数（`0`: 従来の 0 次再利用 / `1`: 弱ダンピング線形外挿・推奨 / `2`: 弱ダンピング 2 次外挿） |
 
 ---
 
@@ -369,3 +380,18 @@ set COMMANDLINE_ARGS=--uv-local-cache --cuda-stream --cuda-malloc --use-ck-atten
 | 24 steps 単独（キャッシュなし） | 15.44 秒 | 1.32x | 0.8666 | 21.54 dB | 10.34 | 0.980917 | ステップ削減のみ |
 | **24 steps + `CFG-Cache (int=2, 0.25–0.90)`** | **12.97 秒** | **1.57x** | **0.8539** | **20.44 dB** | **11.54** | **0.977986** | 元 BF16 43.1 秒比 **約 3.3x** |
 | （参考）`--fast-fp16`（Block 0/39 FP16 化のみ, 32st） | 19.33 秒 | 1.07x | 0.9164 | 23.85 dB | 6.28 | 0.990649 | 同セッション基準 20.59 秒比 |
+
+### 11.3 高次外挿（`order=1/2`）vs 0 次再利用（`order=0`）の 2 シーン比較（1024×1024, 32 steps）
+
+滑らかな昼シーン（SceneA: 教室）と高コントラスト・高周波な夜シーン（SceneB: ネオン夜景）の 2 条件で、同一スキップ数・ほぼ同速のまま画質を比較した実測値です。
+
+| 設定 | SceneA SSIM | SceneA PSNR | SceneB SSIM | SceneB PSNR | 平均 SSIM | 備考 |
+|---|---:|---:|---:|---:|---:|---|
+| `FBC` 既定 (`0.045, m1, w6`) `order=0` | 0.9194 | 26.21 dB | 0.8958 | 23.70 dB | 0.9076 | 従来 0 次 |
+| **`FBC` 既定 (`0.045, m1, w6`) `order=1`（新既定）** | **0.9225** | **26.40 dB** | **0.9069** | **24.36 dB** | **0.9147** | 両シーン全指標改善（`1.2x`） |
+| `FBC` 高速 (`0.060, m2, w5`) `order=0` | 0.8611 | 22.13 dB | 0.6775 | 16.98 dB | 0.7693 | 従来 0 次（`1.41x`） |
+| **`FBC` 高速 (`0.060, m2, w5`) `order=1`** | **0.8833** | **23.72 dB** | **0.6791** | **17.01 dB** | **0.7812** | SceneA で PSNR `+1.59 dB`（`1.41–1.47x`） |
+| `FBC` 高速 (`0.060, m2, w5`) `order=2` | 0.8704 | 23.26 dB | **0.6924** | **17.20 dB** | **0.7814** | 高周波シーンで最も改善 |
+| `CFG-Cache` (`int=2, 0.25–0.90`) `order=0` | 0.9036 | 25.61 dB | 0.7963 | 19.44 dB | 0.8499 | 従来 0 次 |
+| **`CFG-Cache` (`int=2, 0.25–0.90`) `order=1`（新既定）** | **0.9089** | **25.78 dB** | **0.8087** | **19.66 dB** | **0.8588** | 両シーン全指標改善（`1.2x`） |
+| `CFG-Cache` (`int=2, 0.25–0.90`) `order=2` | **0.9156** | **25.75 dB** | 0.7820 | 18.87 dB | 0.8488 | 滑らかシーン向け上位オプション |

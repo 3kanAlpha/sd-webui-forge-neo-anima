@@ -1,7 +1,7 @@
 import logging
 import math
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from backend.patcher.unet import UnetPatcher
@@ -14,6 +14,64 @@ logger = logging.getLogger("CFGCache")
 setup_logger(logger)
 
 
+def _compute_extrap_weights(
+    u: float,
+    history_u: list[float],
+    order: int,
+    damp1: float = 0.45,
+    damp2: float = 0.20,
+    max_step_ratio: float = 2.5,
+) -> list[float]:
+    """Non-uniform Newton/Lagrange extrapolation weights summing to 1.0."""
+    n = len(history_u)
+    eff_order = min(max(0, int(order)), n - 1)
+    if eff_order == 0 or n == 0:
+        return [1.0]
+
+    u0 = history_u[0]
+    u1 = history_u[1]
+    d01 = u0 - u1
+    if abs(d01) < 1e-8:
+        return [1.0]
+
+    du0 = u - u0
+    r1 = du0 / d01
+    if abs(r1) > max_step_ratio:
+        return [1.0]
+
+    if eff_order == 1:
+        a1 = damp1 * r1
+        return [1.0 + a1, -a1]
+
+    u2 = history_u[2]
+    d12 = u1 - u2
+    d02 = u0 - u2
+    if abs(d12) < 1e-8 or abs(d02) < 1e-8:
+        a1 = damp1 * r1
+        return [1.0 + a1, -a1]
+
+    du1 = u - u1
+    r2_base = (du0 * du1) / d02
+    if abs(r2_base / d01) > max_step_ratio * 2.0 or abs(r2_base / d12) > max_step_ratio * 2.0:
+        a1 = damp1 * r1
+        return [1.0 + a1, -a1]
+
+    a1 = damp1 * r1
+    c2_01 = damp2 * r2_base / d01
+    c2_12 = damp2 * r2_base / d12
+    return [1.0 + a1 + c2_01, -a1 - (c2_01 + c2_12), c2_12]
+
+
+def _combine_history(tensors: list[torch.Tensor], weights: list[float]) -> torch.Tensor:
+    if len(weights) == 1:
+        return tensors[0]
+    out = tensors[0] * weights[0]
+    for tensor, w in zip(tensors[1:], weights[1:]):
+        if w != 0.0:
+            out = out + tensor * w
+    return out
+
+
 @dataclass
 class CFGCacheState:
     total_steps: int
@@ -21,6 +79,7 @@ class CFGCacheState:
     start_percent: float
     end_percent: float
     delta_scale: float
+    order: int = 1
 
     step_idx: int = -1
     last_sigma: float = -1.0
@@ -29,7 +88,8 @@ class CFGCacheState:
     total_full: int = 0
     reusing_uncond: bool = False
     uncond_was_computed: bool = False
-    cached_delta: Optional[torch.Tensor] = None
+    # History of full-CFG denoised guidance deltas: [(sigma, delta), ...], newest at index 0.
+    history: list[tuple[float, torch.Tensor]] = field(default_factory=list)
 
     def reset(self):
         self.step_idx = -1
@@ -39,17 +99,27 @@ class CFGCacheState:
         self.total_full = 0
         self.reusing_uncond = False
         self.uncond_was_computed = False
-        self.cached_delta = None
+        self.history.clear()
 
 
 class CFGCacheNode:
-    """Reuse the CFG guidance direction (cond_denoised - uncond_denoised) on
-    selected mid-to-late steps so the model runs with B=1 (cond only) instead
-    of B=2 (cond + uncond).
+    """Reuse or extrapolate the CFG guidance direction on selected mid-to-late
+    steps so the model runs with B=1 (cond only) instead of B=2 (cond + uncond).
+
+    When ``order >= 1``, guidance delta ``(cond_denoised - uncond_denoised)`` is
+    extrapolated along the ``sigma`` axis using damped non-uniform Newton/Lagrange
+    weights, with automatic decay on multi-step skips (``interval >= 3``).
+    ``order == 0`` reproduces legacy 0th-order reuse exactly.
 
     Composes cleanly with First-Block Cache, Spectrum, RescaleCFG, and NGMS
     (``s_min_uncond`` / ``skip_early_cond``).
     """
+
+    DAMP1_ORDER1: float = 0.45
+    DAMP1_ORDER2: float = 0.55
+    DAMP2_ORDER2: float = 0.20
+    DECAY_PER_SKIP: float = 0.5
+    MAX_STEP_RATIO: float = 2.5
 
     @staticmethod
     def patch(
@@ -59,6 +129,7 @@ class CFGCacheNode:
         start_percent: float = 0.25,
         end_percent: float = 0.90,
         delta_scale: float = 1.0,
+        order: int = 1,
     ) -> "UnetPatcher":
         state = CFGCacheState(
             total_steps=max(1, int(total_steps)),
@@ -66,6 +137,7 @@ class CFGCacheNode:
             start_percent=float(start_percent),
             end_percent=float(end_percent),
             delta_scale=float(delta_scale),
+            order=min(2, max(0, int(order))),
         )
 
         m = model.clone()
@@ -92,8 +164,8 @@ class CFGCacheNode:
 
             if (
                 in_window
-                and state.cached_delta is not None
-                and state.cached_delta.shape == x.shape
+                and state.history
+                and state.history[0][1].shape == x.shape
                 and state.skips_since_full < (state.interval - 1)
             ):
                 state.reusing_uncond = True
@@ -111,9 +183,28 @@ class CFGCacheNode:
             cond_denoised = args["cond_denoised"]
             uncond_denoised = args["uncond_denoised"]
             x = args["input"]
+            sig_t = args.get("sigma", args.get("timestep", state.last_sigma))
+            sigma = float(sig_t.reshape(-1)[0].item()) if isinstance(sig_t, torch.Tensor) and sig_t.numel() > 0 else float(sig_t)
 
-            if state.reusing_uncond and state.cached_delta is not None:
-                delta = state.cached_delta.to(device=cond_denoised.device, dtype=cond_denoised.dtype)
+            if state.reusing_uncond and state.history:
+                if state.order == 0 or len(state.history) < 2:
+                    delta = state.history[0][1].to(device=cond_denoised.device, dtype=cond_denoised.dtype)
+                else:
+                    hist_u = [h[0] for h in state.history]
+                    hist_t = [h[1].to(device=cond_denoised.device, dtype=cond_denoised.dtype) for h in state.history]
+                    skip_k = max(0, state.skips_since_full - 1)
+                    decay = CFGCacheNode.DECAY_PER_SKIP**skip_k
+                    base_d1 = CFGCacheNode.DAMP1_ORDER2 if state.order >= 2 else CFGCacheNode.DAMP1_ORDER1
+                    weights = _compute_extrap_weights(
+                        sigma,
+                        hist_u,
+                        state.order,
+                        damp1=base_d1 * decay,
+                        damp2=CFGCacheNode.DAMP2_ORDER2 * (decay**2),
+                        max_step_ratio=CFGCacheNode.MAX_STEP_RATIO,
+                    )
+                    delta = _combine_history(hist_t[: len(weights)], weights)
+
                 if state.delta_scale != 1.0:
                     delta = delta * state.delta_scale
                 eff_uncond_denoised = cond_denoised - delta
@@ -126,7 +217,13 @@ class CFGCacheNode:
                 return eff_uncond + cond_scale * (cond - eff_uncond)
 
             if state.uncond_was_computed:
-                state.cached_delta = (cond_denoised - uncond_denoised).detach()
+                delta = (cond_denoised - uncond_denoised).detach()
+                if state.history and state.history[0][1].shape != delta.shape:
+                    state.history.clear()
+                state.history.insert(0, (sigma, delta))
+                max_hist = max(1, state.order + 1)
+                if len(state.history) > max_hist:
+                    del state.history[max_hist:]
                 state.skips_since_full = 0
                 state.total_full += 1
 

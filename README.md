@@ -61,9 +61,9 @@ RTX 3070（8GB VRAM / Ampere `sm_86`）向けに、Anima-2.9B の画像生成を
   - 毎ステップの GPU→CPU 同期（`timesteps` 一致判定および `torch.equal`）を軽量メタデータ比較へ置換。
   - CFG-Cache / NGMS / Spectrum 併用時の `B=2 → B=1` 遷移でもキャッシュ済み Cross-Attention KV の Cond スライスを再利用し、KV 再計算を全ステップ通して初回 1 回のみに削減。
 - **`First-Block Cache Integrated`（新規ビルトイン拡張）**:
-  - Block 0 の出力残差の相対 L1 変化が閾値未満のステップだけ Block 1〜39 をスキップし、直前残差を再利用（Cond / Uncond ストリーム別に管理するため CFG-Cache と併用可能）。infotext 保存・復元対応。
+  - Block 0 の出力残差の相対 L1 変化が閾値未満のステップだけ Block 1〜39 をスキップし、`sigma` 軸上の弱ダンピング外挿（`Extrapolation Order`: 既定 `1`、`0` で従来の 0 次再利用、`2` で 2 次外挿）で残差を再構成します（Cond / Uncond ストリーム別に管理するため CFG-Cache と併用可能）。infotext 保存・復元対応（`fbc_order` 未記載の過去 infotext は自動で `0` 次互換復元）。
 - **`CFG Cache Integrated`（新規ビルトイン拡張）**:
-  - 中盤〜終盤の指定区間で CFG ガイダンス差分（`cond_denoised - uncond_denoised`）を再利用し、Uncond 推論を省いて `B=1`（Cond のみ）で実行。infotext 保存・復元対応。
+  - 中盤〜終盤の指定区間で CFG ガイダンス差分（`cond_denoised - uncond_denoised`）を `sigma` 軸上の弱ダンピング外挿（`Extrapolation Order`: 既定 `1`、`0` で従来の 0 次再利用、`2` で 2 次外挿）で予測し、Uncond 推論を省いて `B=1`（Cond のみ）で実行します。infotext 保存・復元対応（`cfg_cache_order` 未記載の過去 infotext は自動で `0` 次互換復元）。
 - **Block 0 / 39 の実行時 FP16 化（`--fast-fp16` 指定時のみ有効・チェックポイント無変更）**:
   - 起動引数に `--fast-fp16` を追加すると、BF16 維持ブロック（Block 0 / 39）を実行時に FP16＋cuBLAS FP16 累算で処理し、約 1 秒/32 steps 追加短縮します（精度最優先の既定動作では BF16 を維持）。
 
